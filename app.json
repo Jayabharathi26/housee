@@ -4,7 +4,7 @@
     "slug": "housee",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./assets/images/housee-icon.jpg",
+    "icon": "./assets/images/housee-icon.png",
     "scheme": "housee",
     "userInterfaceStyle": "light",
     "ios": {
@@ -15,14 +15,14 @@
       "package": "com.housee.rental",
       "adaptiveIcon": {
         "backgroundColor": "#174C45",
-        "foregroundImage": "./assets/images/housee-icon.jpg"
+        "foregroundImage": "./assets/images/housee-icon.png"
       },
       "predictiveBackGestureEnabled": false
     },
     "web": {
       "output": "single",
       "bundler": "metro",
-      "favicon": "./assets/images/housee-icon.jpg"
+      "favicon": "./assets/images/housee-icon.png"
     },
     "plugins": [
       "expo-router",
@@ -30,7 +30,7 @@
         "expo-splash-screen",
         {
           "backgroundColor": "#174C45",
-          "image": "./assets/images/housee-icon.jpg",
+          "image": "./assets/images/housee-icon.png",
           "imageWidth": 120
         }
       ],
