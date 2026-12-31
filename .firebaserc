@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "amped-result-ftpdm",
+    "production": "amped-result-ftpdm"
+  }
+}

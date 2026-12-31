@@ -1,7 +1,7 @@
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
-import React from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import React, { useState } from 'react';
+import { Linking, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { BrandLogo, PrimaryButton, SecondaryButton, StatusBadge } from '@/components/ui';
@@ -9,9 +9,29 @@ import { useApp } from '@/context/AppContext';
 import { Colors, Radius, Shadows, Spacing, Typography } from '@/theme/tokens';
 
 export default function AuthWelcomeScreen() {
-  const { state, loginWithEmail, showToast } = useApp();
+  const { state, loginWithEmail, signInWithGoogle, showToast, cloudInfo } = useApp();
   const role = state.selectedRole ?? 'tenant';
   const isOwner = role === 'owner';
+  const [googleBusy, setGoogleBusy] = useState(false);
+  const [browserAuthUrl, setBrowserAuthUrl] = useState<string | null>(null);
+  const [authMsg, setAuthMsg] = useState('');
+
+  const handleGoogleSignIn = async () => {
+    setGoogleBusy(true);
+    setAuthMsg('');
+    setBrowserAuthUrl(null);
+    const res = await signInWithGoogle(role);
+    setGoogleBusy(false);
+    if (res.ok && res.user) {
+      showToast(`Connected to Cloud as ${res.user.fullName}`, 'success');
+      router.replace(res.user.role === 'owner' ? '/(owner)/dashboard' : '/(tenant)/home');
+      return;
+    }
+    if (res.needsBrowserPopup && res.standaloneUrl) {
+      setBrowserAuthUrl(res.standaloneUrl);
+    }
+    setAuthMsg(res.error ?? 'Could not sign in with Google.');
+  };
 
   const handleQuickDemo = () => {
     const email = isOwner ? 'owner@housee.in' : 'tenant@housee.in';
@@ -46,7 +66,29 @@ export default function AuthWelcomeScreen() {
         </View>
 
         <View style={styles.buttons}>
-          <PrimaryButton
+          {Platform.OS === 'web' ? (
+            <PrimaryButton
+              title={googleBusy ? 'Connecting...' : 'Continue with Google (Live Cloud)'}
+              icon="logo-google"
+              size="lg"
+              loading={googleBusy}
+              onPress={handleGoogleSignIn}
+            />
+          ) : null}
+          {authMsg ? (
+            <View style={styles.infoBox}>
+              <Text style={styles.infoText}>{authMsg}</Text>
+              {browserAuthUrl ? (
+                <Pressable
+                  onPress={() => Linking.openURL(browserAuthUrl)}
+                  style={styles.browserLinkBtn}>
+                  <Text style={styles.browserLinkText}>Open in Browser to Sign In</Text>
+                  <Ionicons name="open-outline" size={15} color={Colors.primary} />
+                </Pressable>
+              ) : null}
+            </View>
+          ) : null}
+          <SecondaryButton
             title="Continue with Phone Number"
             icon="call-outline"
             size="lg"
@@ -67,14 +109,14 @@ export default function AuthWelcomeScreen() {
           </Pressable>
         </View>
 
-        {/* Instant Portfolio Demo Card */}
+        {/* Cloud & Local Demo Info Card */}
         <View style={styles.demoCard}>
           <View style={styles.demoHeader}>
-            <Ionicons name="flask-outline" size={18} color={Colors.primary} />
-            <Text style={styles.demoTitle}>Quick Prototype Demo</Text>
+            <Ionicons name="cloud-done-outline" size={18} color={Colors.success} />
+            <Text style={styles.demoTitle}>Firebase Cloud Connected ({cloudInfo.databaseId})</Text>
           </View>
           <Text style={styles.demoDesc}>
-            Explore immediately with pre-seeded Indian properties, enquiries, visits & chat using local storage.
+            Web Google Sign-In syncs live with Firestore (`{cloudInfo.projectId}`). Or test offline anytime with pre-seeded Indian properties below:
           </Text>
           <Text style={styles.demoCred}>
             Email: {isOwner ? 'owner@housee.in' : 'tenant@housee.in'}  •  Password: password123
@@ -119,7 +161,7 @@ const styles = StyleSheet.create({
   },
   hero: {
     alignItems: 'center',
-    marginBottom: Spacing.xxxl,
+    marginBottom: Spacing.xxl,
   },
   heading: {
     fontFamily: Typography.headingExtraBold,
@@ -140,6 +182,32 @@ const styles = StyleSheet.create({
   buttons: {
     gap: Spacing.md,
     marginBottom: Spacing.xxl,
+  },
+  infoBox: {
+    backgroundColor: Colors.infoSoft,
+    padding: Spacing.md,
+    borderRadius: Radius.md,
+    gap: 6,
+    borderWidth: 1,
+    borderColor: 'rgba(84,132,184,0.22)',
+  },
+  infoText: {
+    fontFamily: Typography.bodyRegular,
+    fontSize: 12.5,
+    lineHeight: 18,
+    color: Colors.textPrimary,
+  },
+  browserLinkBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    alignSelf: 'flex-start',
+  },
+  browserLinkText: {
+    fontFamily: Typography.bodyBold,
+    fontSize: 13,
+    color: Colors.primary,
+    textDecorationLine: 'underline',
   },
   createLink: {
     alignItems: 'center',
@@ -170,7 +238,7 @@ const styles = StyleSheet.create({
   },
   demoTitle: {
     fontFamily: Typography.headingBold,
-    fontSize: 14,
+    fontSize: 13.5,
     color: Colors.primaryDark,
   },
   demoDesc: {

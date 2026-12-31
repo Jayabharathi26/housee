@@ -1,7 +1,33 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import { onAuthStateChanged } from 'firebase/auth';
+import { doc, getDoc, Unsubscribe } from 'firebase/firestore';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
 import { createInitialState } from '@/data/seed';
+import {
+  addCloudWishlist,
+  createCloudEnquiry,
+  createCloudMessage,
+  createCloudNotification,
+  createCloudVisit,
+  deleteCloudProperty,
+  markCloudMessageRead,
+  markCloudNotificationRead,
+  removeCloudWishlist,
+  saveCloudProperty,
+  subscribeToCloudData,
+  updateCloudEnquiry,
+  updateCloudVisit,
+  upsertCloudUser,
+} from '@/services/cloudSync';
+import {
+  auth,
+  db,
+  firebaseProjectId,
+  firebaseSignOut,
+  firestoreDatabaseId,
+  signInWithGoogleWeb,
+} from '@/services/firebase';
 import {
   AppSettings,
   AppState,
@@ -31,11 +57,15 @@ interface AuthResult {
   ok: boolean;
   error?: string;
   user?: User;
+  needsBrowserPopup?: boolean;
+  standaloneUrl?: string;
 }
 
 interface AppContextValue {
   state: AppState;
   isHydrated: boolean;
+  isCloudUser: boolean;
+  cloudInfo: { projectId: string; databaseId: string };
   currentUser: User | null;
   toast: ToastMessage | null;
   showToast: (text: string, type?: ToastMessage['type']) => void;
@@ -44,6 +74,7 @@ interface AppContextValue {
   // Entry & Auth
   completeOnboarding: () => void;
   setSelectedRole: (role: UserRole) => void;
+  signInWithGoogle: (role: UserRole) => Promise<AuthResult>;
   loginWithEmail: (email: string, password: string, role: UserRole) => AuthResult;
   loginWithPhone: (phone: string, role: UserRole) => AuthResult;
   registerUser: (input: {
@@ -124,7 +155,134 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<AppState>(() => createInitialState());
   const [isHydrated, setIsHydrated] = useState(false);
   const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [isCloudUser, setIsCloudUser] = useState(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cloudUnsubRef = useRef<Unsubscribe | null>(null);
+
+  const cloudInfo = useMemo(
+    () => ({ projectId: firebaseProjectId, databaseId: firestoreDatabaseId }),
+    []
+  );
+
+  // Sync authenticated Firebase Auth user & Firestore collections cleanly
+  useEffect(() => {
+    const unsubAuth = onAuthStateChanged(auth, async (fbUser) => {
+      cloudUnsubRef.current?.();
+      cloudUnsubRef.current = null;
+
+      if (!fbUser) {
+        setIsCloudUser(false);
+        return;
+      }
+
+      setIsCloudUser(true);
+
+      // Load existing user profile from Firestore if present
+      try {
+        const pubSnap = await getDoc(doc(db, 'users', fbUser.uid));
+        const privSnap = await getDoc(doc(db, 'users_private', fbUser.uid));
+        if (pubSnap.exists()) {
+          const pub = pubSnap.data();
+          const priv = privSnap.exists() ? privSnap.data() : {};
+          const syncedUser: User = {
+            id: fbUser.uid,
+            fullName: pub.fullName ?? fbUser.displayName ?? 'HOUSEE User',
+            email: priv.email ?? fbUser.email ?? '',
+            phone: priv.phone ?? '',
+            password: '',
+            role: pub.role ?? 'tenant',
+            preferredLocation: priv.preferredLocation,
+            address: priv.address,
+            isVerified: Boolean(pub.isVerified),
+            createdAt: pub.createdAt ?? new Date().toISOString(),
+          };
+          setState((prev) => ({
+            ...prev,
+            currentUserId: syncedUser.id,
+            selectedRole: syncedUser.role,
+            hasCompletedOnboarding: true,
+            users: [syncedUser, ...prev.users.filter((u) => u.id !== syncedUser.id)],
+          }));
+        }
+      } catch (e) {
+        console.warn('Cloud profile read skipped:', e);
+      }
+
+      const mergeById = <T extends { id: string }>(seedList: T[], cloudList: T[]): T[] => {
+        const map = new Map<string, T>();
+        for (const item of seedList) map.set(item.id, item);
+        for (const item of cloudList) map.set(item.id, item);
+        return Array.from(map.values());
+      };
+
+      cloudUnsubRef.current = subscribeToCloudData(fbUser.uid, {
+        onPublicUsers: (cloudUsers) => {
+          setState((prev) => {
+            const byId = new Map<string, User>(prev.users.map((u) => [u.id, u]));
+            for (const cu of cloudUsers) {
+              const existing = byId.get(cu.id);
+              byId.set(cu.id, {
+                id: cu.id,
+                fullName: cu.fullName,
+                email: existing?.email ?? '',
+                phone: existing?.phone ?? '',
+                password: '',
+                role: cu.role,
+                isVerified: cu.isVerified,
+                preferredLocation: existing?.preferredLocation,
+                address: existing?.address,
+                createdAt: cu.createdAt,
+              });
+            }
+            return { ...prev, users: Array.from(byId.values()) };
+          });
+        },
+        onProperties: (cloudProps) => {
+          setState((prev) => ({
+            ...prev,
+            properties: mergeById(prev.properties.filter((p) => !p.id.startsWith('prop_')), cloudProps).length > 0
+              ? mergeById(createInitialState().properties, cloudProps)
+              : prev.properties,
+          }));
+        },
+        onEnquiries: (cloudEnqs) => {
+          setState((prev) => ({
+            ...prev,
+            enquiries: mergeById(prev.enquiries, cloudEnqs),
+          }));
+        },
+        onVisits: (cloudVisits) => {
+          setState((prev) => ({
+            ...prev,
+            visits: mergeById(prev.visits, cloudVisits),
+          }));
+        },
+        onMessages: (cloudMsgs) => {
+          setState((prev) => ({
+            ...prev,
+            messages: mergeById(prev.messages, cloudMsgs),
+          }));
+        },
+        onNotifications: (cloudNotifs) => {
+          setState((prev) => ({
+            ...prev,
+            notifications: mergeById(prev.notifications, cloudNotifs),
+          }));
+        },
+        onWishlist: (cloudWish) => {
+          setState((prev) => ({
+            ...prev,
+            wishlist: mergeById(prev.wishlist, cloudWish),
+          }));
+        },
+      });
+    });
+
+    return () => {
+      unsubAuth();
+      cloudUnsubRef.current?.();
+    };
+  }, []);
 
   const showToast = useCallback((text: string, type: ToastMessage['type'] = 'success') => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -217,6 +375,64 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const setSelectedRole = useCallback((role: UserRole) => {
     setState((prev) => ({ ...prev, selectedRole: role }));
   }, []);
+
+  const signInWithGoogle = useCallback(
+    async (role: UserRole): Promise<AuthResult> => {
+      const res = await signInWithGoogleWeb();
+      if (!res.ok || !res.uid) {
+        return {
+          ok: false,
+          error: res.error,
+          needsBrowserPopup: res.needsBrowserPopup,
+          standaloneUrl: res.standaloneUrl,
+        };
+      }
+      const now = new Date().toISOString();
+      let resolvedRole: UserRole = role;
+      let resolvedName = res.displayName ?? 'HOUSEE User';
+      let isNew = true;
+      let createdAt = now;
+      try {
+        const snap = await getDoc(doc(db, 'users', res.uid));
+        if (snap.exists()) {
+          const data = snap.data();
+          isNew = false;
+          resolvedRole = data.role ?? role;
+          resolvedName = data.fullName ?? resolvedName;
+          createdAt = data.createdAt ?? now;
+        }
+        await upsertCloudUser({
+          uid: res.uid,
+          fullName: resolvedName,
+          email: res.email ?? '',
+          role: resolvedRole,
+          isNew,
+          createdAt,
+        });
+      } catch (e) {
+        console.warn('Cloud user upsert skipped:', e);
+      }
+      const cloudUser: User = {
+        id: res.uid,
+        fullName: resolvedName,
+        email: res.email ?? '',
+        phone: '',
+        password: '',
+        role: resolvedRole,
+        isVerified: false,
+        createdAt,
+      };
+      setState((prev) => ({
+        ...prev,
+        currentUserId: cloudUser.id,
+        selectedRole: cloudUser.role,
+        hasCompletedOnboarding: true,
+        users: [cloudUser, ...prev.users.filter((u) => u.id !== cloudUser.id)],
+      }));
+      return { ok: true, user: cloudUser };
+    },
+    []
+  );
 
   const loginWithEmail = useCallback(
     (email: string, password: string, role: UserRole): AuthResult => {
@@ -349,6 +565,21 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     (patch: Partial<Pick<User, 'fullName' | 'email' | 'phone' | 'preferredLocation' | 'address' | 'profileImage'>>) => {
       setState((prev) => {
         if (!prev.currentUserId) return prev;
+        const current = prev.users.find((u) => u.id === prev.currentUserId);
+        if (auth.currentUser && auth.currentUser.uid === prev.currentUserId && current) {
+          const merged = { ...current, ...patch };
+          upsertCloudUser({
+            uid: merged.id,
+            fullName: merged.fullName,
+            email: merged.email,
+            phone: merged.phone,
+            role: merged.role,
+            preferredLocation: merged.preferredLocation,
+            address: merged.address,
+            isNew: false,
+            createdAt: merged.createdAt,
+          }).catch((e) => console.warn('Cloud profile update failed:', e));
+        }
         return {
           ...prev,
           users: prev.users.map((u) => (u.id === prev.currentUserId ? { ...u, ...patch } : u)),
@@ -359,6 +590,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logout = useCallback(() => {
+    firebaseSignOut().catch(() => {});
     setState((prev) => ({ ...prev, currentUserId: null }));
   }, []);
 
@@ -420,10 +652,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         return;
       }
       setState((prev) => {
-        const exists = prev.wishlist.some(
+        const existing = prev.wishlist.find(
           (w) => w.tenantId === prev.currentUserId && w.propertyId === propertyId
         );
-        if (exists) {
+        if (existing) {
+          if (auth.currentUser && auth.currentUser.uid === prev.currentUserId) {
+            removeCloudWishlist(existing.id).catch((e) => console.warn('Cloud wishlist delete skipped:', e));
+          }
           showToast('Removed from Saved Homes', 'info');
           return {
             ...prev,
@@ -432,18 +667,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             ),
           };
         }
+        const item = {
+          id: `${prev.currentUserId}_${propertyId}`,
+          tenantId: prev.currentUserId!,
+          propertyId,
+          createdAt: new Date().toISOString(),
+        };
+        if (auth.currentUser && auth.currentUser.uid === prev.currentUserId) {
+          addCloudWishlist(item).catch((e) => console.warn('Cloud wishlist add skipped:', e));
+        }
         showToast('Saved to your Wishlist', 'success');
         return {
           ...prev,
-          wishlist: [
-            {
-              id: createId('wish'),
-              tenantId: prev.currentUserId!,
-              propertyId,
-              createdAt: new Date().toISOString(),
-            },
-            ...prev.wishlist,
-          ],
+          wishlist: [item, ...prev.wishlist],
         };
       });
     },
@@ -459,10 +695,13 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         ...input,
         id: createId('prop'),
         ownerId: state.currentUserId,
-        popularity: 80,
+        popularity: auth.currentUser ? 0 : 80,
         createdAt: now,
         updatedAt: now,
       };
+      if (auth.currentUser && auth.currentUser.uid === state.currentUserId) {
+        saveCloudProperty(newProp, true).catch((e) => console.warn('Cloud property create skipped:', e));
+      }
       setState((prev) => ({
         ...prev,
         properties: [newProp, ...prev.properties],
@@ -484,12 +723,20 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const updateProperty = useCallback(
     (id: string, patch: Partial<Property>) => {
-      setState((prev) => ({
-        ...prev,
-        properties: prev.properties.map((p) =>
-          p.id === id ? { ...p, ...patch, updatedAt: new Date().toISOString() } : p
-        ),
-      }));
+      setState((prev) => {
+        const target = prev.properties.find((p) => p.id === id);
+        if (target && auth.currentUser && auth.currentUser.uid === target.ownerId) {
+          saveCloudProperty({ ...target, ...patch, updatedAt: new Date().toISOString() }, false).catch((e) =>
+            console.warn('Cloud property update skipped:', e)
+          );
+        }
+        return {
+          ...prev,
+          properties: prev.properties.map((p) =>
+            p.id === id ? { ...p, ...patch, updatedAt: new Date().toISOString() } : p
+          ),
+        };
+      });
     },
     []
   );
@@ -499,6 +746,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setState((prev) => {
         const target = prev.properties.find((p) => p.id === id);
         if (!target) return prev;
+        const updatedProp = { ...target, listingStatus: status, updatedAt: new Date().toISOString() };
+        if (auth.currentUser && auth.currentUser.uid === target.ownerId) {
+          saveCloudProperty(updatedProp, false).catch((e) =>
+            console.warn('Cloud listing status update skipped:', e)
+          );
+        }
         const label =
           status === 'active'
             ? 'Active'
@@ -509,9 +762,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             : 'Inactive';
         return {
           ...prev,
-          properties: prev.properties.map((p) =>
-            p.id === id ? { ...p, listingStatus: status, updatedAt: new Date().toISOString() } : p
-          ),
+          properties: prev.properties.map((p) => (p.id === id ? updatedProp : p)),
           notifications: pushNotification(
             prev,
             target.ownerId,
@@ -527,13 +778,19 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const deleteProperty = useCallback((id: string) => {
-    setState((prev) => ({
-      ...prev,
-      properties: prev.properties.filter((p) => p.id !== id),
-      wishlist: prev.wishlist.filter((w) => w.propertyId !== id),
-      enquiries: prev.enquiries.filter((e) => e.propertyId !== id),
-      visits: prev.visits.filter((v) => v.propertyId !== id),
-    }));
+    setState((prev) => {
+      const target = prev.properties.find((p) => p.id === id);
+      if (target && auth.currentUser && auth.currentUser.uid === target.ownerId) {
+        deleteCloudProperty(id).catch((e) => console.warn('Cloud property delete skipped:', e));
+      }
+      return {
+        ...prev,
+        properties: prev.properties.filter((p) => p.id !== id),
+        wishlist: prev.wishlist.filter((w) => w.propertyId !== id),
+        enquiries: prev.enquiries.filter((e) => e.propertyId !== id),
+        visits: prev.visits.filter((v) => v.propertyId !== id),
+      };
+    });
   }, []);
 
   // Enquiries
@@ -583,6 +840,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         updatedAt: now,
       };
 
+      if (auth.currentUser && auth.currentUser.uid === state.currentUserId && !prop.id.startsWith('prop_')) {
+        createCloudEnquiry(enquiry)
+          .then(() =>
+            createCloudNotification(
+              {
+                id: createId('notif'),
+                userId: prop.ownerId,
+                title: 'New Property Enquiry',
+                message: `${enquiry.tenantName} enquired about "${prop.title}".`,
+                type: 'enquiry_submitted',
+                relatedId: enquiry.id,
+                isRead: false,
+                createdAt: now,
+              },
+              state.currentUserId!
+            )
+          )
+          .catch((e) => console.warn('Cloud enquiry sync skipped:', e));
+      }
+
       setState((prev) => {
         let notifs = pushNotification(
           prev,
@@ -618,15 +895,40 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const enq = prev.enquiries.find((e) => e.id === enquiryId);
         if (!enq) return prev;
         const prop = prev.properties.find((p) => p.id === enq.propertyId);
+        const now = new Date().toISOString();
+        const trimmed = response.trim() || enq.ownerResponse;
+        if (auth.currentUser && auth.currentUser.uid === enq.ownerId) {
+          updateCloudEnquiry(enquiryId, {
+            status: nextStatus,
+            ownerResponse: trimmed,
+            updatedAt: now,
+          })
+            .then(() =>
+              createCloudNotification(
+                {
+                  id: createId('notif'),
+                  userId: enq.tenantId,
+                  title: 'Owner Responded',
+                  message: `Your enquiry for "${prop?.title ?? 'your home'}" was updated to ${nextStatus.replace('_', ' ')}.`,
+                  type: 'owner_response',
+                  relatedId: enq.id,
+                  isRead: false,
+                  createdAt: now,
+                },
+                enq.ownerId
+              )
+            )
+            .catch((e) => console.warn('Cloud enquiry response skipped:', e));
+        }
         return {
           ...prev,
           enquiries: prev.enquiries.map((e) =>
             e.id === enquiryId
               ? {
                   ...e,
-                  ownerResponse: response.trim() || e.ownerResponse,
+                  ownerResponse: trimmed,
                   status: nextStatus,
-                  updatedAt: new Date().toISOString(),
+                  updatedAt: now,
                 }
               : e
           ),
@@ -650,10 +952,16 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         const enq = prev.enquiries.find((e) => e.id === enquiryId);
         if (!enq) return prev;
         const prop = prev.properties.find((p) => p.id === enq.propertyId);
+        const now = new Date().toISOString();
+        if (auth.currentUser && (auth.currentUser.uid === enq.ownerId || auth.currentUser.uid === enq.tenantId)) {
+          updateCloudEnquiry(enquiryId, { status, updatedAt: now }).catch((e) =>
+            console.warn('Cloud enquiry status update skipped:', e)
+          );
+        }
         return {
           ...prev,
           enquiries: prev.enquiries.map((e) =>
-            e.id === enquiryId ? { ...e, status, updatedAt: new Date().toISOString() } : e
+            e.id === enquiryId ? { ...e, status, updatedAt: now } : e
           ),
           notifications: pushNotification(
             prev,
@@ -708,6 +1016,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         createdAt: now,
         updatedAt: now,
       };
+
+      if (auth.currentUser && auth.currentUser.uid === state.currentUserId && !prop.id.startsWith('prop_')) {
+        createCloudVisit(visit)
+          .then(() =>
+            createCloudNotification(
+              {
+                id: createId('notif'),
+                userId: prop.ownerId,
+                title: 'New Visit Request',
+                message: `Visit requested for "${prop.title}" on ${input.requestedDate} at ${input.requestedTime}.`,
+                type: 'visit_requested',
+                relatedId: visit.id,
+                isRead: false,
+                createdAt: now,
+              },
+              state.currentUserId!
+            )
+          )
+          .catch((e) => console.warn('Cloud visit sync skipped:', e));
+      }
 
       setState((prev) => {
         const tenant = prev.users.find((u) => u.id === prev.currentUserId);
@@ -768,7 +1096,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setState((prev) => {
         const prop = prev.properties.find((p) => p.id === target.propertyId);
         const now = new Date().toISOString();
-        const notifyUserId = prev.currentUserId === target.ownerId ? target.tenantId : target.ownerId;
+        const isOwnerActing = prev.currentUserId === target.ownerId;
+        const notifyUserId = isOwnerActing ? target.tenantId : target.ownerId;
         const notifType: NotificationType =
           status === 'confirmed'
             ? 'visit_confirmed'
@@ -777,6 +1106,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             : status === 'rescheduled'
             ? 'visit_rescheduled'
             : 'visit_requested';
+
+        if (auth.currentUser) {
+          const patch = isOwnerActing
+            ? {
+                status,
+                confirmedDate: options?.confirmedDate ?? (status === 'confirmed' ? target.requestedDate : target.confirmedDate),
+                confirmedTime: options?.confirmedTime ?? (status === 'confirmed' ? target.requestedTime : target.confirmedTime),
+                ownerNote: options?.ownerNote ?? target.ownerNote,
+                updatedAt: now,
+              }
+            : status === 'cancelled'
+            ? { status, updatedAt: now }
+            : {
+                status,
+                requestedDate: options?.confirmedDate ?? target.requestedDate,
+                requestedTime: options?.confirmedTime ?? target.requestedTime,
+                updatedAt: now,
+              };
+          updateCloudVisit(visitId, patch).catch((e) => console.warn('Cloud visit update skipped:', e));
+        }
 
         const updatedVisits = prev.visits.map((v) =>
           v.id === visitId
@@ -843,6 +1192,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         readStatus: false,
       };
 
+      if (auth.currentUser && auth.currentUser.uid === state.currentUserId && !input.propertyId.startsWith('prop_')) {
+        createCloudMessage(msg)
+          .then(() =>
+            createCloudNotification(
+              {
+                id: createId('notif'),
+                userId: input.receiverId,
+                title: 'New Message',
+                message: msg.content.slice(0, 80),
+                type: 'new_message',
+                relatedId: msg.id,
+                isRead: false,
+                createdAt: msg.timestamp,
+              },
+              state.currentUserId!
+            )
+          )
+          .catch((e) => console.warn('Cloud message skipped:', e));
+      }
+
       setState((prev) => {
         const sender = prev.users.find((u) => u.id === prev.currentUserId);
         return {
@@ -854,7 +1223,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
             `Message from ${sender?.fullName ?? 'HOUSEE User'}`,
             msg.content.slice(0, 80),
             'new_message',
-            conversationId
+            msg.id
           ),
         };
       });
@@ -867,6 +1236,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const markConversationRead = useCallback((conversationId: string) => {
     setState((prev) => {
       if (!prev.currentUserId) return prev;
+      if (auth.currentUser && auth.currentUser.uid === prev.currentUserId) {
+        prev.messages
+          .filter((m) => m.conversationId === conversationId && m.receiverId === prev.currentUserId && !m.readStatus)
+          .forEach((m) => markCloudMessageRead(m.id).catch(() => {}));
+      }
       return {
         ...prev,
         messages: prev.messages.map((m) =>
@@ -885,6 +1259,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   // Notifications
   const markNotificationRead = useCallback((id: string) => {
+    if (auth.currentUser) {
+      markCloudNotificationRead(id).catch(() => {});
+    }
     setState((prev) => ({
       ...prev,
       notifications: prev.notifications.map((n) => (n.id === id ? { ...n, isRead: true } : n)),
@@ -894,6 +1271,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const markAllNotificationsRead = useCallback(() => {
     setState((prev) => {
       if (!prev.currentUserId) return prev;
+      if (auth.currentUser && auth.currentUser.uid === prev.currentUserId) {
+        prev.notifications
+          .filter((n) => n.userId === prev.currentUserId && !n.isRead)
+          .forEach((n) => markCloudNotificationRead(n.id).catch(() => {}));
+      }
       return {
         ...prev,
         notifications: prev.notifications.map((n) =>
@@ -919,12 +1301,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     () => ({
       state,
       isHydrated,
+      isCloudUser,
+      cloudInfo,
       currentUser,
       toast,
       showToast,
       clearToast,
       completeOnboarding,
       setSelectedRole,
+      signInWithGoogle,
       loginWithEmail,
       loginWithPhone,
       registerUser,
@@ -958,12 +1343,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [
       state,
       isHydrated,
+      isCloudUser,
+      cloudInfo,
       currentUser,
       toast,
       showToast,
       clearToast,
       completeOnboarding,
       setSelectedRole,
+      signInWithGoogle,
       loginWithEmail,
       loginWithPhone,
       registerUser,

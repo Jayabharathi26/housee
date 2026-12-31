@@ -1,0 +1,201 @@
+{
+  "entities": {
+    "UserPublic": {
+      "title": "Public User Profile",
+      "description": "PII-free user profile for property owner attribution and chat display.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "fullName": { "type": "string", "maxLength": 100 },
+        "role": { "type": "string", "pattern": "^(tenant|owner)$" },
+        "isVerified": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["uid", "fullName", "role", "isVerified", "createdAt"]
+    },
+    "UserPrivate": {
+      "title": "Private User Profile",
+      "description": "Owner-only contact details and preferences.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "email": { "type": "string", "maxLength": 320 },
+        "phone": { "type": "string", "maxLength": 20 },
+        "preferredLocation": { "type": "string", "maxLength": 100 },
+        "address": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "Property": {
+      "title": "Rental Property",
+      "description": "Rental home listing published or drafted by a property owner.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "title": { "type": "string", "maxLength": 140 },
+        "description": { "type": "string", "maxLength": 3000 },
+        "houseRules": { "type": "string", "maxLength": 1000 },
+        "additionalInfo": { "type": "string", "maxLength": 1000 },
+        "contactPreference": { "type": "string", "pattern": "^(Phone & Chat|Chat Only|Phone Only)$" },
+        "propertyType": { "type": "string", "pattern": "^(Apartment|Independent House|Villa|Studio|PG)$" },
+        "bhk": { "type": "integer" },
+        "bathrooms": { "type": "integer" },
+        "area": { "type": "number" },
+        "floor": { "type": "integer" },
+        "totalFloors": { "type": "integer" },
+        "country": { "type": "string", "maxLength": 60 },
+        "state": { "type": "string", "maxLength": 80 },
+        "city": { "type": "string", "maxLength": 80 },
+        "locality": { "type": "string", "maxLength": 100 },
+        "address": { "type": "string", "maxLength": 300 },
+        "pincode": { "type": "string", "maxLength": 12 },
+        "landmark": { "type": "string", "maxLength": 160 },
+        "rent": { "type": "number" },
+        "deposit": { "type": "number" },
+        "maintenance": { "type": "number" },
+        "minRentalPeriodMonths": { "type": "integer" },
+        "furnishing": { "type": "string", "pattern": "^(Fully Furnished|Semi Furnished|Unfurnished)$" },
+        "amenities": { "type": "array", "maxItems": 14, "items": { "type": "string", "maxLength": 50 } },
+        "images": { "type": "array", "maxItems": 8, "items": { "type": "string", "maxLength": 2048 } },
+        "coverImage": { "type": "string", "maxLength": 2048 },
+        "availabilityDate": { "type": "string", "maxLength": 40 },
+        "availabilityStatus": { "type": "string", "pattern": "^(Available Now|Available Soon)$" },
+        "preferredTenantType": { "type": "string", "pattern": "^(Family|Bachelors|Working Professionals|Students|Anyone)$" },
+        "gatedCommunity": { "type": "boolean" },
+        "petFriendly": { "type": "boolean" },
+        "familyPreferred": { "type": "boolean" },
+        "bachelorFriendly": { "type": "boolean" },
+        "listingStatus": { "type": "string", "pattern": "^(active|draft|rented|inactive)$" },
+        "popularity": { "type": "integer" },
+        "nearbyFacilities": { "type": "array", "maxItems": 8, "items": { "type": "object" } },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "ownerId", "title", "description", "propertyType", "city", "locality", "rent", "deposit", "listingStatus", "createdAt", "updatedAt"]
+    },
+    "Enquiry": {
+      "title": "Property Enquiry",
+      "description": "Enquiry submitted by a tenant to a property owner.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "propertyId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "tenantId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "tenantName": { "type": "string", "maxLength": 100 },
+        "tenantPhone": { "type": "string", "maxLength": 20 },
+        "tenantEmail": { "type": "string", "maxLength": 320 },
+        "message": { "type": "string", "maxLength": 1500 },
+        "ownerResponse": { "type": "string", "maxLength": 1500 },
+        "moveInDate": { "type": "string", "maxLength": 40 },
+        "occupants": { "type": "integer" },
+        "status": { "type": "string", "pattern": "^(pending|responded|visit_requested|visit_confirmed|accepted|rejected|closed)$" },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "propertyId", "tenantId", "ownerId", "tenantName", "message", "status", "createdAt", "updatedAt"]
+    },
+    "Visit": {
+      "title": "Property Visit",
+      "description": "Visit scheduling request between tenant and owner.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "propertyId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "tenantId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "ownerId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "requestedDate": { "type": "string", "maxLength": 40 },
+        "requestedTime": { "type": "string", "maxLength": 30 },
+        "confirmedDate": { "type": "string", "maxLength": 40 },
+        "confirmedTime": { "type": "string", "maxLength": 30 },
+        "status": { "type": "string", "pattern": "^(pending|confirmed|rejected|rescheduled|completed|cancelled)$" },
+        "message": { "type": "string", "maxLength": 1000 },
+        "ownerNote": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "maxLength": 40 },
+        "updatedAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "propertyId", "tenantId", "ownerId", "requestedDate", "requestedTime", "status", "createdAt", "updatedAt"]
+    },
+    "Message": {
+      "title": "Chat Message",
+      "description": "Direct message between tenant and property owner linked to a property.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "conversationId": { "type": "string", "maxLength": 400 },
+        "senderId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "receiverId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "propertyId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "content": { "type": "string", "maxLength": 2000 },
+        "timestamp": { "type": "string", "maxLength": 40 },
+        "readStatus": { "type": "boolean" }
+      },
+      "required": ["id", "conversationId", "senderId", "receiverId", "propertyId", "content", "timestamp", "readStatus"]
+    },
+    "Notification": {
+      "title": "User Notification",
+      "description": "Activity notification scoped to a recipient user.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "userId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "createdBy": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "title": { "type": "string", "maxLength": 140 },
+        "message": { "type": "string", "maxLength": 600 },
+        "type": { "type": "string", "pattern": "^(enquiry_submitted|owner_response|visit_requested|visit_confirmed|visit_rejected|visit_rescheduled|new_message|listing_status|recommendation)$" },
+        "relatedId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "userId", "createdBy", "title", "message", "type", "isRead", "createdAt"]
+    },
+    "WishlistItem": {
+      "title": "Wishlist Entry",
+      "description": "Tenant saved property reference with deterministic ID (tenantId_propertyId).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 257, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "tenantId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "propertyId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_-]+$" },
+        "createdAt": { "type": "string", "maxLength": 40 }
+      },
+      "required": ["id", "tenantId", "propertyId", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "UserPublic",
+      "description": "Public non-PII profile info for owner names and chat headers."
+    },
+    "/users_private/{userId}": {
+      "schema": "UserPrivate",
+      "description": "Private user contact details readable/writable only by the owning user."
+    },
+    "/properties/{propertyId}": {
+      "schema": "Property",
+      "description": "Rental listings: active properties readable by authenticated users; drafts/management restricted to owner."
+    },
+    "/enquiries/{enquiryId}": {
+      "schema": "Enquiry",
+      "description": "Participant-scoped property enquiries with state-machine transitions and non-deletable history."
+    },
+    "/visits/{visitId}": {
+      "schema": "Visit",
+      "description": "Participant-scoped property visit requests with state-machine transitions and non-deletable history."
+    },
+    "/messages/{messageId}": {
+      "schema": "Message",
+      "description": "Direct messages between sender and receiver linked to a property with deterministic conversationId."
+    },
+    "/notifications/{notificationId}": {
+      "schema": "Notification",
+      "description": "User-scoped notifications verified against referenced enquiry/visit/message participation."
+    },
+    "/wishlists/{wishlistId}": {
+      "schema": "WishlistItem",
+      "description": "Tenant-owned saved property entries with deterministic deduplication IDs."
+    }
+  }
+}

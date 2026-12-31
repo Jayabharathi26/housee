@@ -1,0 +1,547 @@
+rules_version = '2';
+
+// Assumed Data Model:
+//   users/{userId}: uid (safeId, immutable), fullName (1..100), role ('tenant'|'owner', immutable), isVerified (bool, false on create, immutable), createdAt (ISO string, immutable)
+//   users_private/{userId}: uid (safeId, immutable), email (valid email), phone (<=20), preferredLocation (<=100), address (<=300), createdAt (ISO string, immutable)
+//   properties/{propertyId}: id (safeId == propertyId, immutable), ownerId (safeId, immutable), title (1..140), description (1..3000), propertyType (enum), bhk/bathrooms/area/floor/totalFloors/minRentalPeriodMonths/popularity (ints), rent (500..10M), deposit (0..50M), maintenance (0..1M), furnishing (enum), availabilityStatus (enum), preferredTenantType (enum), contactPreference (enum), amenities (list <= 20 of short strings), images (list <= 8 of safe keys/https URLs), coverImage (safe key/https URL), nearbyFacilities (list <= 8), listingStatus ('active'|'draft'|'rented'|'inactive'), createdAt (immutable), updatedAt
+//   enquiries/{enquiryId}: id (safeId == enquiryId, immutable), propertyId (immutable, active FK), tenantId (immutable, tenant role), ownerId (immutable, matches property owner), tenantName, tenantPhone, tenantEmail (valid email if non-empty), message, ownerResponse (owner-only), moveInDate, occupants (int 1..30), status (state machine), createdAt (immutable), updatedAt
+//   visits/{visitId}: id (safeId == visitId, immutable), propertyId (immutable, active FK), tenantId (immutable, tenant role), ownerId (immutable, matches property owner), requestedDate, requestedTime, confirmedDate (owner-only), confirmedTime (owner-only), status (state machine), message, ownerNote (owner-only), createdAt (immutable), updatedAt
+//   messages/{messageId}: id (safeId == messageId, immutable), conversationId (bound to property + pair), senderId (immutable), receiverId (immutable), propertyId (immutable, valid FK), content (1..2000), timestamp (immutable), readStatus (false on create; receiver flips true)
+//   notifications/{notificationId}: id (safeId == notificationId, immutable), userId (immutable, valid user FK), createdBy (immutable == auth.uid), title, message, type (enum), relatedId (verified FK for cross-user types), isRead (false on create; recipient flips true), createdAt (immutable)
+//   wishlists/{wishlistId}: id (deterministic tenantId_propertyId == wishlistId, immutable), tenantId (immutable, tenant role), propertyId (immutable, valid property FK), createdAt (immutable)
+//
+// Access Matrix:
+//   users: get/list -> authenticated (PII-free); create/update/delete -> self only
+//   users_private: get/create/update/delete -> self only; list -> denied
+//   properties: get/list -> authenticated AND (listingStatus == 'active' || ownerId == uid); create/update/delete -> owner (create also requires role == 'owner')
+//   enquiries: get/list -> participant (tenantId or ownerId); create -> tenant (active property FK, no ownerResponse); update -> state-machine restricted per participant; delete -> denied
+//   visits: get/list -> participant (tenantId or ownerId); create -> tenant (active property FK, no owner fields); update -> state-machine restricted per participant; delete -> denied
+//   messages: get/list -> participant (senderId or receiverId); create -> sender (valid user/property FK + deterministic conversationId); update -> receiver readStatus->true only; delete -> denied
+//   notifications: get/list/delete -> recipient (userId == uid); create -> self (recommendation/listing_status) OR verified participant of referenced enquiry/visit/message; update -> recipient isRead->true only
+//   wishlists: get/list/delete -> owner (tenantId == uid); create -> tenant (deterministic ID + valid property FK); update -> denied
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isSafeId(val) {
+      return val is string && val.size() > 0 && val.size() <= 128 && val.matches("^[a-zA-Z0-9_-]+$");
+    }
+
+    function isIsoDateLike(val) {
+      return val is string
+        && val.size() >= 10
+        && val.size() <= 40
+        && val.matches("^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])(T[0-9]{2}:[0-9]{2}(:[0-9]{2}([.][0-9]+)?)?(Z|[+-][0-9]{2}:[0-9]{2}))?$");
+    }
+
+    function isNonEmptyStr(val, maxLen) {
+      return val is string && val.size() > 0 && val.size() <= maxLen;
+    }
+
+    function isOptStr(data, key, maxLen) {
+      return !(key in data) || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptBool(data, key) {
+      return !(key in data) || data[key] is bool;
+    }
+
+    function isOptNum(data, key, minVal, maxVal) {
+      return !(key in data) || (data[key] is number && data[key] >= minVal && data[key] <= maxVal);
+    }
+
+    function isOptInt(data, key, minVal, maxVal) {
+      return !(key in data) || (data[key] is int && data[key] >= minVal && data[key] <= maxVal);
+    }
+
+    function isValidEmail(email) {
+      return email is string && email.size() <= 320 && email.matches("^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+[.][a-zA-Z]{2,}$");
+    }
+
+    function isValidAssetRef(val) {
+      return val is string
+        && val.size() > 0
+        && val.size() <= 2048
+        && (val.matches("^[a-z0-9_-]{2,64}$") || val.matches("^https://[a-zA-Z0-9.-]+(:[0-9]+)?(/[^\\s]*)?$"));
+    }
+
+    function isValidStringListItem(list, idx, maxLen) {
+      return list.size() <= idx || (list[idx] is string && list[idx].size() <= maxLen);
+    }
+
+    function isValidAssetListItem(list, idx) {
+      return list.size() <= idx || isValidAssetRef(list[idx]);
+    }
+
+    function isValidNearbyItem(list, idx) {
+      return list.size() <= idx
+        || (list[idx] is map
+          && list[idx].keys().hasOnly(['category', 'name', 'distance'])
+          && list[idx].category in ['School', 'Hospital', 'Transit', 'Shopping']
+          && isNonEmptyStr(list[idx].name, 100)
+          && isNonEmptyStr(list[idx].distance, 30));
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function hasUserRole(expectedRole) {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == expectedRole;
+    }
+
+    function isValidUserPublic(data) {
+      return data.keys().hasAll(['uid', 'fullName', 'role', 'isVerified', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'fullName', 'role', 'isVerified', 'createdAt'])
+        && isSafeId(data.uid)
+        && isNonEmptyStr(data.fullName, 100)
+        && data.role in ['tenant', 'owner']
+        && data.isVerified is bool
+        && isIsoDateLike(data.createdAt);
+    }
+
+    function isValidUserPrivate(data) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'phone', 'preferredLocation', 'address', 'createdAt'])
+        && isSafeId(data.uid)
+        && isValidEmail(data.email)
+        && isOptStr(data, 'phone', 20)
+        && isOptStr(data, 'preferredLocation', 100)
+        && isOptStr(data, 'address', 300)
+        && isIsoDateLike(data.createdAt);
+    }
+
+    function isValidProperty(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'title', 'description', 'propertyType',
+          'city', 'locality', 'rent', 'deposit', 'listingStatus',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'title', 'description', 'houseRules', 'additionalInfo',
+          'contactPreference', 'propertyType', 'bhk', 'bathrooms', 'area',
+          'floor', 'totalFloors', 'country', 'state', 'city', 'locality',
+          'address', 'pincode', 'landmark', 'rent', 'deposit', 'maintenance',
+          'minRentalPeriodMonths', 'furnishing', 'amenities', 'images',
+          'coverImage', 'availabilityDate', 'availabilityStatus',
+          'preferredTenantType', 'gatedCommunity', 'petFriendly',
+          'familyPreferred', 'bachelorFriendly', 'listingStatus',
+          'popularity', 'nearbyFacilities', 'createdAt', 'updatedAt'
+        ])
+        && isSafeId(data.id)
+        && isSafeId(data.ownerId)
+        && isNonEmptyStr(data.title, 140)
+        && isNonEmptyStr(data.description, 3000)
+        && isOptStr(data, 'houseRules', 1000)
+        && isOptStr(data, 'additionalInfo', 1000)
+        && (!('contactPreference' in data) || data.contactPreference in ['Phone & Chat', 'Chat Only', 'Phone Only'])
+        && data.propertyType in ['Apartment', 'Independent House', 'Villa', 'Studio', 'PG']
+        && isOptInt(data, 'bhk', 0, 20)
+        && isOptInt(data, 'bathrooms', 1, 20)
+        && isOptNum(data, 'area', 50, 100000)
+        && isOptInt(data, 'floor', 0, 200)
+        && isOptInt(data, 'totalFloors', 1, 200)
+        && (!('floor' in data && 'totalFloors' in data) || data.floor <= data.totalFloors)
+        && isOptStr(data, 'country', 60)
+        && isOptStr(data, 'state', 80)
+        && isNonEmptyStr(data.city, 80)
+        && isNonEmptyStr(data.locality, 100)
+        && isOptStr(data, 'address', 300)
+        && isOptStr(data, 'pincode', 12)
+        && isOptStr(data, 'landmark', 160)
+        && data.rent is number && data.rent >= 500 && data.rent <= 10000000
+        && data.deposit is number && data.deposit >= 0 && data.deposit <= 50000000
+        && isOptNum(data, 'maintenance', 0, 1000000)
+        && isOptInt(data, 'minRentalPeriodMonths', 1, 120)
+        && (!('furnishing' in data) || data.furnishing in ['Fully Furnished', 'Semi Furnished', 'Unfurnished'])
+        && (!('amenities' in data) || (
+          data.amenities is list && data.amenities.size() <= 14
+          && isValidStringListItem(data.amenities, 0, 50)
+          && isValidStringListItem(data.amenities, 1, 50)
+          && isValidStringListItem(data.amenities, 2, 50)
+          && isValidStringListItem(data.amenities, 3, 50)
+          && isValidStringListItem(data.amenities, 4, 50)
+          && isValidStringListItem(data.amenities, 5, 50)
+          && isValidStringListItem(data.amenities, 6, 50)
+          && isValidStringListItem(data.amenities, 7, 50)
+          && isValidStringListItem(data.amenities, 8, 50)
+          && isValidStringListItem(data.amenities, 9, 50)
+          && isValidStringListItem(data.amenities, 10, 50)
+          && isValidStringListItem(data.amenities, 11, 50)
+          && isValidStringListItem(data.amenities, 12, 50)
+          && isValidStringListItem(data.amenities, 13, 50)
+        ))
+        && (!('images' in data) || (
+          data.images is list && data.images.size() <= 8
+          && isValidAssetListItem(data.images, 0)
+          && isValidAssetListItem(data.images, 1)
+          && isValidAssetListItem(data.images, 2)
+          && isValidAssetListItem(data.images, 3)
+          && isValidAssetListItem(data.images, 4)
+          && isValidAssetListItem(data.images, 5)
+          && isValidAssetListItem(data.images, 6)
+          && isValidAssetListItem(data.images, 7)
+        ))
+        && (!('coverImage' in data) || isValidAssetRef(data.coverImage))
+        && (!('availabilityDate' in data) || isIsoDateLike(data.availabilityDate))
+        && (!('availabilityStatus' in data) || data.availabilityStatus in ['Available Now', 'Available Soon'])
+        && (!('preferredTenantType' in data) || data.preferredTenantType in ['Family', 'Bachelors', 'Working Professionals', 'Students', 'Anyone'])
+        && isOptBool(data, 'gatedCommunity')
+        && isOptBool(data, 'petFriendly')
+        && isOptBool(data, 'familyPreferred')
+        && isOptBool(data, 'bachelorFriendly')
+        && data.listingStatus in ['active', 'draft', 'rented', 'inactive']
+        && isOptInt(data, 'popularity', 0, 1000000)
+        && (!('nearbyFacilities' in data) || (
+          data.nearbyFacilities is list && data.nearbyFacilities.size() <= 8
+          && isValidNearbyItem(data.nearbyFacilities, 0)
+          && isValidNearbyItem(data.nearbyFacilities, 1)
+          && isValidNearbyItem(data.nearbyFacilities, 2)
+          && isValidNearbyItem(data.nearbyFacilities, 3)
+          && isValidNearbyItem(data.nearbyFacilities, 4)
+          && isValidNearbyItem(data.nearbyFacilities, 5)
+          && isValidNearbyItem(data.nearbyFacilities, 6)
+          && isValidNearbyItem(data.nearbyFacilities, 7)
+        ))
+        && isIsoDateLike(data.createdAt)
+        && isIsoDateLike(data.updatedAt);
+    }
+
+    function isValidEnquiry(data) {
+      return data.keys().hasAll([
+          'id', 'propertyId', 'tenantId', 'ownerId', 'tenantName',
+          'message', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'propertyId', 'tenantId', 'ownerId', 'tenantName',
+          'tenantPhone', 'tenantEmail', 'message', 'ownerResponse',
+          'moveInDate', 'occupants', 'status', 'createdAt', 'updatedAt'
+        ])
+        && isSafeId(data.id)
+        && isSafeId(data.propertyId)
+        && isSafeId(data.tenantId)
+        && isSafeId(data.ownerId)
+        && isNonEmptyStr(data.tenantName, 100)
+        && isOptStr(data, 'tenantPhone', 20)
+        && (!('tenantEmail' in data) || data.tenantEmail == '' || isValidEmail(data.tenantEmail))
+        && isNonEmptyStr(data.message, 1500)
+        && isOptStr(data, 'ownerResponse', 1500)
+        && (!('moveInDate' in data) || isIsoDateLike(data.moveInDate))
+        && isOptInt(data, 'occupants', 1, 30)
+        && data.status in ['pending', 'responded', 'visit_requested', 'visit_confirmed', 'accepted', 'rejected', 'closed']
+        && isIsoDateLike(data.createdAt)
+        && isIsoDateLike(data.updatedAt);
+    }
+
+    function isValidVisit(data) {
+      return data.keys().hasAll([
+          'id', 'propertyId', 'tenantId', 'ownerId', 'requestedDate',
+          'requestedTime', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'propertyId', 'tenantId', 'ownerId', 'requestedDate',
+          'requestedTime', 'confirmedDate', 'confirmedTime', 'status',
+          'message', 'ownerNote', 'createdAt', 'updatedAt'
+        ])
+        && isSafeId(data.id)
+        && isSafeId(data.propertyId)
+        && isSafeId(data.tenantId)
+        && isSafeId(data.ownerId)
+        && isIsoDateLike(data.requestedDate)
+        && isNonEmptyStr(data.requestedTime, 30)
+        && (!('confirmedDate' in data) || isIsoDateLike(data.confirmedDate))
+        && isOptStr(data, 'confirmedTime', 30)
+        && data.status in ['pending', 'confirmed', 'rejected', 'rescheduled', 'completed', 'cancelled']
+        && isOptStr(data, 'message', 1000)
+        && isOptStr(data, 'ownerNote', 1000)
+        && isIsoDateLike(data.createdAt)
+        && isIsoDateLike(data.updatedAt);
+    }
+
+    function isValidMessage(data) {
+      return data.keys().hasAll([
+          'id', 'conversationId', 'senderId', 'receiverId',
+          'propertyId', 'content', 'timestamp', 'readStatus'
+        ])
+        && data.keys().hasOnly([
+          'id', 'conversationId', 'senderId', 'receiverId',
+          'propertyId', 'content', 'timestamp', 'readStatus'
+        ])
+        && isSafeId(data.id)
+        && isNonEmptyStr(data.conversationId, 400)
+        && isSafeId(data.senderId)
+        && isSafeId(data.receiverId)
+        && isSafeId(data.propertyId)
+        && isNonEmptyStr(data.content, 2000)
+        && isIsoDateLike(data.timestamp)
+        && data.readStatus is bool;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll([
+          'id', 'userId', 'createdBy', 'title', 'message',
+          'type', 'isRead', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'userId', 'createdBy', 'title', 'message',
+          'type', 'relatedId', 'isRead', 'createdAt'
+        ])
+        && isSafeId(data.id)
+        && isSafeId(data.userId)
+        && isSafeId(data.createdBy)
+        && isNonEmptyStr(data.title, 140)
+        && isNonEmptyStr(data.message, 600)
+        && data.type in [
+          'enquiry_submitted', 'owner_response', 'visit_requested',
+          'visit_confirmed', 'visit_rejected', 'visit_rescheduled',
+          'new_message', 'listing_status', 'recommendation'
+        ]
+        && (!('relatedId' in data) || isSafeId(data.relatedId))
+        && data.isRead is bool
+        && isIsoDateLike(data.createdAt);
+    }
+
+    function isValidWishlist(data) {
+      return data.keys().hasAll(['id', 'tenantId', 'propertyId', 'createdAt'])
+        && data.keys().hasOnly(['id', 'tenantId', 'propertyId', 'createdAt'])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 257 && data.id.matches("^[a-zA-Z0-9_-]+$")
+        && isSafeId(data.tenantId)
+        && isSafeId(data.propertyId)
+        && isIsoDateLike(data.createdAt);
+    }
+
+    function isValidNotificationCreate(data) {
+      return (
+        data.userId == request.auth.uid
+        && data.type in ['listing_status', 'recommendation']
+      ) || (
+        data.userId != request.auth.uid
+        && ('relatedId' in data)
+        && (
+          (data.type == 'enquiry_submitted'
+            && exists(/databases/$(database)/documents/enquiries/$(data.relatedId))
+            && get(/databases/$(database)/documents/enquiries/$(data.relatedId)).data.tenantId == request.auth.uid
+            && get(/databases/$(database)/documents/enquiries/$(data.relatedId)).data.ownerId == data.userId
+            && get(/databases/$(database)/documents/enquiries/$(data.relatedId)).data.status == 'pending')
+          || (data.type == 'owner_response'
+            && exists(/databases/$(database)/documents/enquiries/$(data.relatedId))
+            && get(/databases/$(database)/documents/enquiries/$(data.relatedId)).data.ownerId == request.auth.uid
+            && get(/databases/$(database)/documents/enquiries/$(data.relatedId)).data.tenantId == data.userId)
+          || (data.type == 'visit_requested'
+            && exists(/databases/$(database)/documents/visits/$(data.relatedId))
+            && get(/databases/$(database)/documents/visits/$(data.relatedId)).data.tenantId == request.auth.uid
+            && get(/databases/$(database)/documents/visits/$(data.relatedId)).data.ownerId == data.userId
+            && get(/databases/$(database)/documents/visits/$(data.relatedId)).data.status == 'pending')
+          || (data.type == 'visit_confirmed'
+            && exists(/databases/$(database)/documents/visits/$(data.relatedId))
+            && get(/databases/$(database)/documents/visits/$(data.relatedId)).data.ownerId == request.auth.uid
+            && get(/databases/$(database)/documents/visits/$(data.relatedId)).data.tenantId == data.userId
+            && get(/databases/$(database)/documents/visits/$(data.relatedId)).data.status == 'confirmed')
+          || (data.type == 'visit_rejected'
+            && exists(/databases/$(database)/documents/visits/$(data.relatedId))
+            && get(/databases/$(database)/documents/visits/$(data.relatedId)).data.ownerId == request.auth.uid
+            && get(/databases/$(database)/documents/visits/$(data.relatedId)).data.tenantId == data.userId
+            && get(/databases/$(database)/documents/visits/$(data.relatedId)).data.status == 'rejected')
+          || (data.type == 'visit_rescheduled'
+            && exists(/databases/$(database)/documents/visits/$(data.relatedId))
+            && get(/databases/$(database)/documents/visits/$(data.relatedId)).data.status == 'rescheduled'
+            && (
+              (get(/databases/$(database)/documents/visits/$(data.relatedId)).data.tenantId == request.auth.uid
+                && get(/databases/$(database)/documents/visits/$(data.relatedId)).data.ownerId == data.userId)
+              || (get(/databases/$(database)/documents/visits/$(data.relatedId)).data.ownerId == request.auth.uid
+                && get(/databases/$(database)/documents/visits/$(data.relatedId)).data.tenantId == data.userId)
+            ))
+          || (data.type == 'new_message'
+            && exists(/databases/$(database)/documents/messages/$(data.relatedId))
+            && get(/databases/$(database)/documents/messages/$(data.relatedId)).data.senderId == request.auth.uid
+            && get(/databases/$(database)/documents/messages/$(data.relatedId)).data.receiverId == data.userId)
+        )
+      );
+    }
+
+    match /users/{userId} {
+      allow get, list: if isAuthenticated();
+      allow create: if isOwner(userId)
+        && request.resource.data.uid == userId
+        && request.resource.data.isVerified == false
+        && isValidUserPublic(request.resource.data);
+      allow update: if isOwner(userId)
+        && areImmutableFieldsUnchanged(['uid', 'role', 'isVerified', 'createdAt'])
+        && isValidUserPublic(request.resource.data);
+      allow delete: if false;
+    }
+
+    match /users_private/{userId} {
+      allow get, delete: if isOwner(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && request.resource.data.uid == userId
+        && isValidUserPrivate(request.resource.data);
+      allow update: if isOwner(userId)
+        && areImmutableFieldsUnchanged(['uid', 'createdAt'])
+        && isValidUserPrivate(request.resource.data);
+    }
+
+    match /properties/{propertyId} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.listingStatus == 'active' || resource.data.ownerId == request.auth.uid);
+      allow create: if isAuthenticated()
+        && isValidProperty(request.resource.data)
+        && hasUserRole('owner')
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.id == propertyId
+        && request.resource.data.get('popularity', 0) == 0;
+      allow update: if isAuthenticated()
+        && resource.data.ownerId == request.auth.uid
+        && isValidProperty(request.resource.data)
+        && areImmutableFieldsUnchanged(['id', 'ownerId', 'popularity', 'createdAt']);
+      allow delete: if isAuthenticated() && resource.data.ownerId == request.auth.uid;
+    }
+
+    match /enquiries/{enquiryId} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.tenantId == request.auth.uid || resource.data.ownerId == request.auth.uid);
+      allow create: if isAuthenticated()
+        && isValidEnquiry(request.resource.data)
+        && hasUserRole('tenant')
+        && request.resource.data.id == enquiryId
+        && request.resource.data.tenantId == request.auth.uid
+        && request.resource.data.ownerId != request.auth.uid
+        && request.resource.data.status == 'pending'
+        && !('ownerResponse' in request.resource.data)
+        && exists(/databases/$(database)/documents/properties/$(request.resource.data.propertyId))
+        && get(/databases/$(database)/documents/properties/$(request.resource.data.propertyId)).data.listingStatus == 'active'
+        && request.resource.data.ownerId == get(/databases/$(database)/documents/properties/$(request.resource.data.propertyId)).data.ownerId;
+      allow update: if isAuthenticated()
+        && isValidEnquiry(request.resource.data)
+        && areImmutableFieldsUnchanged(['id', 'propertyId', 'tenantId', 'ownerId', 'tenantName', 'tenantPhone', 'tenantEmail', 'message', 'moveInDate', 'occupants', 'createdAt'])
+        && !(resource.data.status in ['closed', 'rejected'])
+        && (
+          (resource.data.ownerId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'ownerResponse', 'updatedAt'])
+            && (
+              (resource.data.status == 'pending' && request.resource.data.status in ['responded', 'rejected', 'closed'])
+              || (resource.data.status in ['responded', 'visit_requested'] && request.resource.data.status in ['responded', 'visit_confirmed', 'accepted', 'rejected', 'closed'])
+              || (resource.data.status == 'visit_confirmed' && request.resource.data.status in ['accepted', 'rejected', 'closed'])
+              || (resource.data.status == 'accepted' && request.resource.data.status == 'closed')
+            ))
+          || (resource.data.tenantId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt'])
+            && (
+              (request.resource.data.status == 'visit_requested' && resource.data.status in ['pending', 'responded'])
+              || request.resource.data.status == 'closed'
+            ))
+        );
+      allow delete: if false;
+    }
+
+    match /visits/{visitId} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.tenantId == request.auth.uid || resource.data.ownerId == request.auth.uid);
+      allow create: if isAuthenticated()
+        && isValidVisit(request.resource.data)
+        && hasUserRole('tenant')
+        && request.resource.data.id == visitId
+        && request.resource.data.tenantId == request.auth.uid
+        && request.resource.data.ownerId != request.auth.uid
+        && request.resource.data.status == 'pending'
+        && !('confirmedDate' in request.resource.data)
+        && !('confirmedTime' in request.resource.data)
+        && !('ownerNote' in request.resource.data)
+        && exists(/databases/$(database)/documents/properties/$(request.resource.data.propertyId))
+        && get(/databases/$(database)/documents/properties/$(request.resource.data.propertyId)).data.listingStatus == 'active'
+        && request.resource.data.ownerId == get(/databases/$(database)/documents/properties/$(request.resource.data.propertyId)).data.ownerId;
+      allow update: if isAuthenticated()
+        && isValidVisit(request.resource.data)
+        && areImmutableFieldsUnchanged(['id', 'propertyId', 'tenantId', 'ownerId', 'createdAt'])
+        && !(resource.data.status in ['completed', 'cancelled', 'rejected'])
+        && (
+          (resource.data.ownerId == request.auth.uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'confirmedDate', 'confirmedTime', 'ownerNote', 'updatedAt'])
+            && (
+              (resource.data.status in ['pending', 'rescheduled'] && request.resource.data.status in ['confirmed', 'rejected', 'rescheduled'])
+              || (resource.data.status == 'confirmed' && request.resource.data.status in ['completed', 'cancelled', 'rescheduled'])
+            ))
+          || (resource.data.tenantId == request.auth.uid
+            && resource.data.status in ['pending', 'confirmed', 'rescheduled']
+            && (
+              (request.resource.data.status == 'cancelled'
+                && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'updatedAt']))
+              || (request.resource.data.status == 'rescheduled'
+                && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'requestedDate', 'requestedTime', 'message', 'updatedAt']))
+            ))
+        );
+      allow delete: if false;
+    }
+
+    match /messages/{messageId} {
+      allow get, list: if isAuthenticated()
+        && (resource.data.senderId == request.auth.uid || resource.data.receiverId == request.auth.uid);
+      allow create: if isAuthenticated()
+        && isValidMessage(request.resource.data)
+        && request.resource.data.id == messageId
+        && request.resource.data.senderId == request.auth.uid
+        && request.resource.data.receiverId != request.auth.uid
+        && request.resource.data.readStatus == false
+        && exists(/databases/$(database)/documents/users/$(request.resource.data.receiverId))
+        && exists(/databases/$(database)/documents/properties/$(request.resource.data.propertyId))
+        && get(/databases/$(database)/documents/properties/$(request.resource.data.propertyId)).data.listingStatus != 'draft'
+        && (
+          (get(/databases/$(database)/documents/properties/$(request.resource.data.propertyId)).data.ownerId == request.auth.uid
+            && request.resource.data.conversationId == 'conv_' + request.resource.data.propertyId + '_' + request.resource.data.receiverId + '_' + request.auth.uid)
+          || (get(/databases/$(database)/documents/properties/$(request.resource.data.propertyId)).data.ownerId == request.resource.data.receiverId
+            && get(/databases/$(database)/documents/properties/$(request.resource.data.propertyId)).data.listingStatus == 'active'
+            && request.resource.data.conversationId == 'conv_' + request.resource.data.propertyId + '_' + request.auth.uid + '_' + request.resource.data.receiverId)
+        );
+      allow update: if isAuthenticated()
+        && resource.data.receiverId == request.auth.uid
+        && isValidMessage(request.resource.data)
+        && areImmutableFieldsUnchanged(['id', 'conversationId', 'senderId', 'receiverId', 'propertyId', 'content', 'timestamp'])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readStatus'])
+        && request.resource.data.readStatus == true;
+      allow delete: if false;
+    }
+
+    match /notifications/{notificationId} {
+      allow get, list, delete: if isAuthenticated() && resource.data.userId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && isValidNotification(request.resource.data)
+        && request.resource.data.id == notificationId
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.isRead == false
+        && exists(/databases/$(database)/documents/users/$(request.resource.data.userId))
+        && isValidNotificationCreate(request.resource.data);
+      allow update: if isAuthenticated()
+        && resource.data.userId == request.auth.uid
+        && isValidNotification(request.resource.data)
+        && areImmutableFieldsUnchanged(['id', 'userId', 'createdBy', 'title', 'message', 'type', 'relatedId', 'createdAt'])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead'])
+        && request.resource.data.isRead == true;
+    }
+
+    match /wishlists/{wishlistId} {
+      allow get, list, delete: if isAuthenticated() && resource.data.tenantId == request.auth.uid;
+      allow create: if isAuthenticated()
+        && isValidWishlist(request.resource.data)
+        && hasUserRole('tenant')
+        && request.resource.data.tenantId == request.auth.uid
+        && request.resource.data.id == request.resource.data.tenantId + '_' + request.resource.data.propertyId
+        && wishlistId == request.resource.data.id
+        && exists(/databases/$(database)/documents/properties/$(request.resource.data.propertyId))
+        && get(/databases/$(database)/documents/properties/$(request.resource.data.propertyId)).data.listingStatus == 'active';
+      allow update: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
